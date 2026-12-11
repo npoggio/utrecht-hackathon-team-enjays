@@ -224,3 +224,4 @@ __marimo__/
 .vscode/*
 *.gpkg
 data/tmp/
+*.tif
