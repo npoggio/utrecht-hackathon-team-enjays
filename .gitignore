@@ -227,3 +227,7 @@ data/tmp/
 *.tif
 *.json
 *.txt
+*.png
+*.cache
+*.pt
+*.zip
