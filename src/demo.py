@@ -8,8 +8,9 @@ st.set_page_config(
     layout="wide"
 )
 
+# CSS styling
 
-st.markdown("""
+st.html("""
 <style>
 
     .block-container {
@@ -36,7 +37,11 @@ st.markdown("""
         background: #111D2E;
         border: 1px solid #263449;
         border-radius: 14px;
-        padding: 20px;
+        padding: 18px;
+    }
+
+    [data-testid="stMetricValue"] {
+        font-size: 26px !important;
     }
 
     [data-testid="stFileUploader"] {
@@ -47,30 +52,28 @@ st.markdown("""
     }
 
     [data-testid="stFileUploader"] label,
-[data-testid="stFileUploader"] label p {
-    color: #F1F5F9 !important;
-    font-weight: 500;
-}
+    [data-testid="stFileUploader"] label p {
+        color: #F1F5F9 !important;
+        font-weight: 500;
+    }
 
-[data-testid="stFileUploaderDropzone"] {
-    background-color: #1E293B !important;
-    border: 1px dashed #475569 !important;
-    border-radius: 10px;
-}
+    [data-testid="stFileUploaderDropzone"] {
+        background-color: #1E293B !important;
+        border: 1px dashed #475569 !important;
+        border-radius: 10px;
+    }
 
-[data-testid="stFileUploaderDropzone"] span,
-[data-testid="stFileUploaderDropzone"] small {
-    color: #CBD5E1 !important;
-}
+    [data-testid="stFileUploaderDropzone"] span,
+    [data-testid="stFileUploaderDropzone"] small {
+        color: #CBD5E1 !important;
+    }
 
-[data-testid="stFileUploaderDropzone"] button {
-    background-color: #2DD4BF !important;
-    color: #090F1C !important;
-    border: none !important;
-    font-weight: 600;
-}
-
-    
+    [data-testid="stFileUploaderDropzone"] button {
+        background-color: #2DD4BF !important;
+        color: #090F1C !important;
+        border: none !important;
+        font-weight: 600;
+    }
 
     .stButton > button {
         background: #2DD4BF;
@@ -116,7 +119,18 @@ st.markdown("""
         border: 1px solid #263449;
         border-radius: 14px;
         padding: 20px;
-        min-height: 160px;
+        min-height: 210px;
+        transition: all 0.2s ease;
+    }
+
+    .pipeline-card:hover {
+        border-color: #2DD4BF;
+        transform: translateY(-4px);
+    }
+
+    .pipeline-card h4 {
+        margin: 8px 0 !important;
+        padding: 0 !important;
     }
 
     .step-number {
@@ -126,17 +140,14 @@ st.markdown("""
     }
 
 </style>
-""", unsafe_allow_html=True)
-
-
-# Title and description
-
+""")
 
 
 # Title and description
 
 st.html("""
 <div class="hero">
+
     <p class="eyebrow">
         TEAM ENJAYS
     </p>
@@ -159,9 +170,9 @@ st.html("""
         Jesse Ceuleman · Junhao Li ·
         Ignacio Jacob Uroz Rodríguez · Nico Poggio
     </p>
+
 </div>
 """)
-
 
 
 # Sidebar
@@ -186,7 +197,7 @@ stride = grid_size - overlap
 st.sidebar.write("Stride:", stride, "pixels")
 
 
-
+# How it works
 
 st.subheader("How it works")
 
@@ -302,8 +313,13 @@ def create_grid(image, grid_size, stride):
 
     width, height = image.size
 
-    x_positions = get_positions(width, grid_size, stride)
-    y_positions = get_positions(height, grid_size, stride)
+    x_positions = get_positions(
+        width, grid_size, stride
+    )
+
+    y_positions = get_positions(
+        height, grid_size, stride
+    )
 
     boxes = []
 
@@ -322,6 +338,54 @@ def create_grid(image, grid_size, stride):
     return boxes
 
 
+# Resize images for visualization only
+
+def resize_for_display(image):
+
+    width, height = image.size
+
+    scale = min(2000 / width, 2000 / height, 1)
+
+    new_width = max(1, int(width * scale))
+    new_height = max(1, int(height * scale))
+
+    return image.resize(
+        (new_width, new_height),
+        Image.Resampling.LANCZOS
+    )
+
+
+# Draw the grid directly onto a smaller preview
+
+def visualize_grid(image, boxes):
+
+    preview = resize_for_display(image)
+
+    scale_x = preview.width / image.width
+    scale_y = preview.height / image.height
+
+    draw = ImageDraw.Draw(preview)
+
+    for box in boxes:
+
+        x1, y1, x2, y2 = box
+
+        scaled_box = (
+            int(x1 * scale_x),
+            int(y1 * scale_y),
+            min(preview.width - 1, int(x2 * scale_x)),
+            min(preview.height - 1, int(y2 * scale_y))
+        )
+
+        draw.rectangle(
+            scaled_box,
+            outline="yellow",
+            width=1
+        )
+
+    return preview
+
+
 # Display the image
 
 if uploaded_image is not None:
@@ -332,12 +396,14 @@ if uploaded_image is not None:
 
     boxes = create_grid(original, grid_size, stride)
 
+    original_preview = resize_for_display(original)
+
     # Display image statistics
 
     col1, col2, col3, col4 = st.columns(4)
 
-    col1.metric("Image width", f"{width:,} px")
-    col2.metric("Image height", f"{height:,} px")
+    col1.metric("Image width (px)", f"{width:,}")
+    col2.metric("Image height (px)", f"{height:,}")
     col3.metric("Number of tiles", len(boxes))
     col4.metric("Overlap", f"{overlap} px")
 
@@ -350,6 +416,7 @@ if uploaded_image is not None:
         "Entrance detection"
     ])
 
+
     # TAB 1: ORIGINAL IMAGE
 
     with tab1:
@@ -361,7 +428,16 @@ if uploaded_image is not None:
             "building facades and identify potential entrances."
         )
 
-        st.image(original, use_container_width=True)
+        st.image(
+            original_preview,
+            use_container_width=True
+        )
+
+        st.caption(
+            f"Original resolution: {width:,} × {height:,} pixels. "
+            "The image is resized for visualization only."
+        )
+
 
     # TAB 2: IMAGE GRIDDING
 
@@ -377,17 +453,7 @@ if uploaded_image is not None:
 
         if st.checkbox("Show grid", value=True):
 
-            grid_image = original.copy()
-
-            draw = ImageDraw.Draw(grid_image)
-
-            for box in boxes:
-
-                draw.rectangle(
-                    box,
-                    outline="yellow",
-                    width=5
-                )
+            grid_image = visualize_grid(original, boxes)
 
             st.image(
                 grid_image,
@@ -397,15 +463,16 @@ if uploaded_image is not None:
         else:
 
             st.image(
-                original,
+                original_preview,
                 use_container_width=True
             )
 
         st.caption(
-            f"Grid size: {grid_size} x {grid_size} pixels | "
-            f"Overlap: {overlap} pixels | "
+            f"Grid size: {grid_size} × {grid_size} pixels | "
+            f"Nominal overlap: {overlap} pixels | "
             f"Total tiles: {len(boxes)}"
         )
+
 
     # TAB 3: TILE INSPECTION
 
@@ -422,6 +489,7 @@ if uploaded_image is not None:
 
         box = boxes[tile_index]
 
+        # Crop from the original full-resolution image
         tile = original.crop(box)
 
         col1, col2 = st.columns(2)
@@ -443,13 +511,43 @@ if uploaded_image is not None:
             st.write("Dimensions:", tile.size)
             st.write("X coordinate:", box[0])
             st.write("Y coordinate:", box[1])
-            st.write("Overlap:", overlap)
+            st.write("Nominal overlap:", overlap, "px")
 
             st.write(
                 "These coordinates allow us to place "
                 "the detected entrances back into "
                 "the original image."
             )
+
+        # Highlight the selected tile in the original image
+
+        st.subheader("Location in the original photograph")
+
+        highlighted_image = original_preview.copy()
+
+        scale_x = highlighted_image.width / width
+        scale_y = highlighted_image.height / height
+
+        x1, y1, x2, y2 = box
+
+        draw = ImageDraw.Draw(highlighted_image)
+
+        draw.rectangle(
+            (
+                int(x1 * scale_x),
+                int(y1 * scale_y),
+                min(highlighted_image.width - 1, int(x2 * scale_x)),
+                min(highlighted_image.height - 1, int(y2 * scale_y))
+            ),
+            outline="#2DD4BF",
+            width=4
+        )
+
+        st.image(
+            highlighted_image,
+            use_container_width=True
+        )
+
 
     # TAB 4: ENTRANCE DETECTION
 
@@ -484,19 +582,33 @@ if uploaded_image is not None:
 
         if predicted_image is not None:
 
-            predicted = Image.open(predicted_image)
+            predicted = Image.open(
+                predicted_image
+            ).convert("RGB")
+
+            predicted_preview = resize_for_display(
+                predicted
+            )
 
             col1, col2 = st.columns(2)
 
             with col1:
 
                 st.subheader("Original image")
-                st.image(original, use_container_width=True)
+
+                st.image(
+                    original_preview,
+                    use_container_width=True
+                )
 
             with col2:
 
                 st.subheader("Predicted entrances")
-                st.image(predicted, use_container_width=True)
+
+                st.image(
+                    predicted_preview,
+                    use_container_width=True
+                )
 
             st.caption("Precomputed model predictions")
 
@@ -507,10 +619,16 @@ if uploaded_image is not None:
 
 else:
 
-    st.info("Upload an aerial image to start the demonstration.")
+    st.info(
+        "Upload an aerial image to start the demonstration."
+    )
 
 st.divider()
 
+
 # Footer
 
-st.caption("AI in Vision Hackathon 2026 | Team Enjays")
+st.caption(
+    "AI in Vision Hackathon 2026 | Team Enjays"
+)
+
