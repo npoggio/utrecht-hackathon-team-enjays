@@ -1,5 +1,13 @@
+from pathlib import Path
 import streamlit as st
 from PIL import Image, ImageDraw
+
+ROOT = Path(__file__).resolve().parents[1]
+
+MODEL_PATH = (
+    ROOT / "runs" / "detect" / "runs"
+    / "door_exp1" / "weights" / "best.pt"
+)
 
 # Page configuration
 
@@ -549,6 +557,7 @@ if uploaded_image is not None:
         )
 
 
+    
     # TAB 4: ENTRANCE DETECTION
 
     with tab4:
@@ -556,66 +565,173 @@ if uploaded_image is not None:
         st.header("Entrance detection")
 
         st.write(
-            "Our object detection model identifies "
-            "potential building entrances within each tile."
+            "Our trained object detection model identifies "
+            "potential building entrances within overlapping tiles."
         )
 
         confidence = st.slider(
             "Confidence threshold",
-            0.0, 1.0, 0.5
+            0.05, 1.0, 0.5
         )
 
         if st.button("Detect entrances"):
 
-            st.info(
-                "Model training is in progress. "
-                "Automatic inference is not yet available."
-            )
+            if not MODEL_PATH.exists():
 
-        # Temporary option for precomputed predictions
+                st.error(f"Model weights not found: {MODEL_PATH}")
 
-        predicted_image = st.file_uploader(
-            "Upload a precomputed prediction image",
-            type=["png", "jpg", "jpeg", "tif", "tiff"],
-            key="predictions"
-        )
+            else:
 
-        if predicted_image is not None:
+                try:
 
-            predicted = Image.open(
-                predicted_image
-            ).convert("RGB")
+                    import cv2
+                    import numpy as np
+                    from ultralytics import YOLO
+                    from door_pipeline import detect_doors
 
-            predicted_preview = resize_for_display(
-                predicted
-            )
+                    with st.spinner("Detecting building entrances..."):
 
-            col1, col2 = st.columns(2)
+                        # Load the trained model
+                        model = YOLO(str(MODEL_PATH))
 
-            with col1:
+                        # Convert PIL RGB image to OpenCV BGR
+                        img = cv2.cvtColor(
+                            np.asarray(original),
+                            cv2.COLOR_RGB2BGR
+                        )
 
-                st.subheader("Original image")
+                        # Run Nico's detection pipeline
+                        detections = detect_doors(
+                            img,
+                            model,
+                            conf=confidence,
+                            nms_iou=0.5
+                        )
 
-                st.image(
-                    original_preview,
-                    use_container_width=True
+                        # Save results for Streamlit reruns
+                        st.session_state["detections"] = detections
+                        st.session_state["detection_key"] = (
+                            uploaded_image.file_id,
+                            confidence
+                        )
+
+                except Exception as e:
+
+                    st.error(f"Detection failed: {e}")
+
+        # Display the results
+
+        if (
+            "detections" in st.session_state
+            and st.session_state.get("detection_key")
+            == (uploaded_image.file_id, confidence)
+        ):
+
+            detections = st.session_state["detections"]
+
+            predicted = original_preview.copy()
+            draw = ImageDraw.Draw(predicted)
+
+            scale_x = predicted.width / original.width
+            scale_y = predicted.height / original.height
+
+            for detection in detections.itertuples():
+
+                draw.rectangle(
+                    (
+                        detection.x1 * scale_x,
+                        detection.y1 * scale_y,
+                        detection.x2 * scale_x,
+                        detection.y2 * scale_y
+                    ),
+                    outline="#2DD4BF",
+                    width=3
                 )
 
-            with col2:
+            st.success("Entrance detection completed")
 
-                st.subheader("Predicted entrances")
+            col1, col2, col3 = st.columns(3)
 
-                st.image(
-                    predicted_preview,
-                    use_container_width=True
+            col1.metric(
+                "Detected entrances",
+                len(detections)
+            )
+
+            col2.metric(
+                "Confidence threshold",
+                f"{confidence:.0%}"
+            )
+
+            col3.metric(
+                "Average confidence",
+                f"{detections.conf.mean():.1%}"
+                if not detections.empty else "N/A"
+            )
+
+            st.subheader("Entrance detection results")
+
+            st.image(
+                predicted,
+                use_container_width=True
+            )
+
+            # Inspect individual detected entrances
+
+            if not detections.empty:
+
+                st.subheader("Inspect detected entrances")
+
+                selected = st.selectbox(
+                    "Select a detected entrance",
+                    range(len(detections))
                 )
 
-            st.caption("Precomputed model predictions")
+                detection = detections.iloc[selected]
+
+                padding = 50
+
+                crop = original.crop((
+                    max(0, int(detection.x1) - padding),
+                    max(0, int(detection.y1) - padding),
+                    min(width, int(detection.x2) + padding),
+                    min(height, int(detection.y2) + padding)
+                ))
+
+                left, right = st.columns(2)
+
+                with left:
+
+                    st.image(crop, use_container_width=True)
+
+                with right:
+
+                    st.metric(
+                        "Detection confidence",
+                        f"{detection.conf:.1%}"
+                    )
+
+                    st.write("X coordinate:", round(detection.u, 2))
+                    st.write("Y coordinate:", round(detection.v, 2))
+
+                with st.expander("View all detections"):
+
+                    st.dataframe(
+                        detections,
+                        use_container_width=True
+                    )
+
+                st.download_button(
+                    "Download detection results (CSV)",
+                    detections.to_csv(index=False),
+                    file_name="entrance_detections.csv",
+                    mime="text/csv"
+                )
 
         st.caption(
-            "Confidence filtering will be connected "
-            "once the trained model is integrated."
+            "Detection uses overlapping 512 × 512 tiles "
+            "with 50 pixels of overlap, matching the training pipeline."
         )
+
 
 else:
 
