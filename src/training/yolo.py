@@ -100,5 +100,5 @@ model.train(
 
 # 7. Evaluate on the unseen geographic TEST split
 best_model = YOLO("runs/detect/runs/door_exp1/weights/best.pt")
-metrics = best_model.val(data=str(YAML_PATH), split="test", imgsz=512, device="cpu")
+metrics = best_model.val(data=str(YAML_PATH), split="test", imgsz=512)
 print(f"\nFinal Test mAP50: {metrics.box.map50:.4f}")
