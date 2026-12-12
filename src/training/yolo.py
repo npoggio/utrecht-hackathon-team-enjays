@@ -81,7 +81,7 @@ model = YOLO(str(WEIGHTS_PATH))
 model.train(
     data=str(YAML_PATH),
     imgsz=512,
-    device="cpu",
+    #device="cpu",
     epochs=60,
     batch=8,
     workers=4,
