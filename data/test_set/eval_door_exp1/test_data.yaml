@@ -1,0 +1,6 @@
+path: C:/Users/nicod/repos/utrecht-hackathon-team-enjays/data/test_set/test_out
+train: .
+val: .
+test: .
+names:
+  0: door

@@ -228,7 +228,11 @@ icons = [
     # Reconstruction
     '<path d="M20 10c0 6-8 12-8 12S4 16 4 10'
     'a8 8 0 1 1 16 0z"/>'
-    '<circle cx="12" cy="10" r="3"/>'
+    '<circle cx="12" cy="10" r="3"/>',
+
+    # 3D BAG mapping
+    '<path d="M12 2l9 5v10l-9 5-9-5V7z"/>'
+    '<path d="M12 22V12M21 7l-9 5-9-5"/>'
 ]
 
 steps = [
@@ -247,10 +251,14 @@ steps = [
     (
         "04", "Reconstruction",
         "Mapping predictions back to the original image."
+    ),
+    (
+        "05", "3D BAG mapping",
+        "Raycasting entrances onto 3DBAG buildings and addresses."
     )
 ]
 
-columns = st.columns(4)
+columns = st.columns(5)
 
 for col, (number, title, description), icon in zip(
     columns, steps, icons
@@ -417,11 +425,12 @@ if uploaded_image is not None:
 
     # Create the tabs
 
-    tab1, tab2, tab3, tab4 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
         "Original image",
         "Image gridding",
         "Tile inspection",
-        "Entrance detection"
+        "Entrance detection",
+        "3D BAG mapping"
     ])
 
 
@@ -571,7 +580,7 @@ if uploaded_image is not None:
 
         confidence = st.slider(
             "Confidence threshold",
-            0.05, 1.0, 0.5
+            0.05, 1.0, 0.25  # best F1 on the held-out test set
         )
 
         if st.button("Detect entrances"):
@@ -731,6 +740,15 @@ if uploaded_image is not None:
             "Detection uses overlapping 512 × 512 tiles "
             "with 50 pixels of overlap, matching the training pipeline."
         )
+
+
+    # TAB 5: 3D BAG MAPPING
+
+    with tab5:
+
+        from demo_bag import render_bag_tab
+
+        render_bag_tab(original, uploaded_image)
 
 
 else:

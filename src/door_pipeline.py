@@ -41,7 +41,7 @@ IMAGE_CACHE = REPO_ROOT / "data" / "tmp"
 OUTPUT_DIR = REPO_ROOT / "data" / "output"
 BAG_CACHE = REPO_ROOT / "data" / "3dbag_cache"
 
-TILE_SIZE = 512   # must match training
+TILE_SIZE = 512   # size of the crops cut from the full image (match the training tiles)
 TILE_OVERLAP = 50  # same overlap used to make data/export
 BATCH_SIZE = 16
 
@@ -73,20 +73,30 @@ def get_image(row, cache_dir=IMAGE_CACHE):
 
 # --- 2-4. Tile, detect, map to full-image pixels -------------------------------
 
-def detect_doors(img, model, conf=0.25, nms_iou=0.5):
+def model_imgsz(model, default=TILE_SIZE):
+    """The input size the model was trained at (Ultralytics stores it in the checkpoint)."""
+    train_args = (getattr(model, "ckpt", None) or {}).get("train_args") or {}
+    return int(train_args.get("imgsz") or model.overrides.get("imgsz") or default)
+
+
+def detect_doors(img, model, conf=0.25, nms_iou=0.5, tile_size=TILE_SIZE, imgsz=None):
     """Run the model over overlapping tiles and return detections in full-image pixels.
 
     Columns: x1, y1, x2, y2 (box), conf, u, v (box centre: the pixel we raycast),
     tile_x0, tile_y0 (top-left of the tile the box came from).
+
+    tile_size: crop size cut from the image. imgsz: size the model resizes each crop to;
+    defaults to the size the model was trained at.
     """
+    imgsz = imgsz or model_imgsz(model)
     h, w = img.shape[:2]
-    tiles = get_static_overlapping_grid((w, h), (TILE_SIZE, TILE_SIZE), TILE_OVERLAP)
+    tiles = get_static_overlapping_grid((w, h), (tile_size, tile_size), TILE_OVERLAP)
 
     rows = []
     for start in range(0, len(tiles), BATCH_SIZE):
         batch = tiles[start:start + BATCH_SIZE]
         crops = [img[y0:y1, x0:x1] for x0, x1, y0, y1 in batch]
-        results = model.predict(crops, imgsz=TILE_SIZE, conf=conf, verbose=False)
+        results = model.predict(crops, imgsz=imgsz, conf=conf, verbose=False)
         for (x0, _, y0, _), r in zip(batch, results):
             for (bx1, by1, bx2, by2), c in zip(r.boxes.xyxy.tolist(), r.boxes.conf.tolist()):
                 # local tile pixels -> global image pixels
@@ -124,9 +134,43 @@ def save_overlay(img, dets, path, max_width=4000):
 
 # --- 5-6. Raycast into 3DBAG -----------------------------------------------------
 
+class BuildingSet:
+    """Decoded 3DBAG surfaces for one search bbox, with per-polygon bounds for fast ray tests."""
+
+    def __init__(self, pages):
+        self.polygons = list(pb.surfaces(pages))
+        self.count, self.matched = pb.feature_counts(pages)
+        self.bounds = np.array([np.r_[rings[0].min(axis=0), rings[0].max(axis=0)]
+                                for _, _, _, rings in self.polygons]).reshape(-1, 6)
+
+    def candidates(self, C, d, pad=0.5):
+        """Polygons the ray can possibly hit: where the ray passes through a polygon's
+        height range, its xy position must fall within the polygon's xy bounds.
+        Cuts the polygons pb.geolocate has to test from thousands to a handful."""
+        if not len(self.bounds):
+            return []
+        lo, hi = self.bounds[:, :3] - pad, self.bounds[:, 3:] + pad
+        t_a = (hi[:, 2] - C[2]) / d[2]   # ray points down, so it reaches the top first
+        t_b = (lo[:, 2] - C[2]) / d[2]
+        xy_a = C[:2] + t_a[:, None] * d[:2]
+        xy_b = C[:2] + t_b[:, None] * d[:2]
+        seg_lo, seg_hi = np.minimum(xy_a, xy_b), np.maximum(xy_a, xy_b)
+        keep = np.all((seg_hi >= lo[:, :2]) & (seg_lo <= hi[:, :2]), axis=1) & (t_b > 0)
+        return [self.polygons[i] for i in np.flatnonzero(keep)]
+
+
+def get_buildings(bbox, session, building_cache):
+    if bbox not in building_cache:
+        building_cache[bbox] = BuildingSet(pb.fetch_pages(bbox, BAG_CACHE, session))
+    return building_cache[bbox]
+
+
 def geolocate_detections(dets, camera, signs, session, building_cache,
-                         zmin=pb.DEFAULT_ZMIN, zmax=pb.DEFAULT_ZMAX):
-    """Raycast every detection; return one result row per (detection, sign)."""
+                         zmin=pb.DEFAULT_ZMIN, zmax=pb.DEFAULT_ZMAX, progress=None):
+    """Raycast every detection; return one result row per (detection, sign).
+
+    progress: optional callback progress(done, total), e.g. for a Streamlit progress bar.
+    """
     pose = [float(camera[c]) for c in pb.POSE_COLUMNS]
     out_rows = []
     for i, det in enumerate(dets.itertuples(index=False)):
@@ -136,19 +180,29 @@ def geolocate_detections(dets, camera, signs, session, building_cache,
             try:
                 C, d = pb.construct_ray(det.u, det.v, *pose, s)
                 bbox = pb.search_bbox(C, d, zmin, zmax)
-                if bbox not in building_cache:
-                    pages = pb.fetch_pages(bbox, BAG_CACHE, session)
-                    count, matched = pb.feature_counts(pages)
-                    building_cache[bbox] = (list(pb.surfaces(pages)), count, matched)
-                polygons, count, matched = building_cache[bbox]
-                out.update(pb.geolocate(C, d, polygons, zmin, zmax))
-                out.update(bbox=str(bbox), features_loaded=count, features_matched=matched)
+                buildings = get_buildings(bbox, session, building_cache)
+                out.update(pb.geolocate(C, d, buildings.candidates(C, d), zmin, zmax))
+                out.update(bbox=str(bbox), features_loaded=buildings.count,
+                           features_matched=buildings.matched)
             except Exception as e:
                 out.update(status="error", error=str(e))
             out_rows.append(out)
-        print(f"\r  raycast {i + 1}/{len(dets)}", end="", flush=True)
-    print()
+        if progress:
+            progress(i + 1, len(dets))
+        else:
+            print(f"\r  raycast {i + 1}/{len(dets)}", end="", flush=True)
+    if not progress:
+        print()
     return out_rows
+
+
+def add_maps_url(df):
+    """Google Maps link with a pin on the exact hit point, placed after the coordinates."""
+    url = [f"https://www.google.com/maps/search/?api=1&query={lat:.7f},{lon:.7f}"
+           if pd.notna(lat) else None for lat, lon in zip(df.latitude, df.longitude)]
+    df = df.drop(columns=["google_maps_url"], errors="ignore")
+    df.insert(list(df.columns).index("longitude") + 1, "google_maps_url", url)
+    return df
 
 
 def write_outputs(results, out_dir):
@@ -158,6 +212,8 @@ def write_outputs(results, out_dir):
     df = df[[c for c in lead if c in df] + [c for c in df if c not in lead]]
     if "building_id" in df:
         df = add_addresses(df)  # BAG addresses via PDOK, cached per building
+    if "latitude" in df:
+        df = add_maps_url(df)
     # Everything, including no_hit / roof hits / errors, for debugging.
     df.to_csv(out_dir / "doors_all.csv", index=False)
 
@@ -181,8 +237,12 @@ def parse_args():
     pick.add_argument("--names", nargs="+", help="BESTANDSNAAM values to process")
     pick.add_argument("--limit", type=int, default=1, help="process the first N images (default 1)")
     ap.add_argument("--model", default=str(MODEL_PATH))
-    ap.add_argument("--conf", type=float, default=0.5, help="detection confidence threshold")
+    ap.add_argument("--conf", type=float, default=0.25, help="detection confidence threshold")
     ap.add_argument("--nms-iou", type=float, default=0.5)
+    ap.add_argument("--tile-size", type=int, default=TILE_SIZE,
+                    help="crop size in pixels cut from the full image (default 512)")
+    ap.add_argument("--imgsz", type=int,
+                    help="model input size; default: the size the model was trained at")
     ap.add_argument("--sign", choices=["-1", "1", "both"], default="-1",
                     help="raster axis sign for construct_ray; -1 gave 191/203 wall hits vs 8/203 "
                          "for +1 in the 2026-12-12 baseline")
@@ -208,6 +268,7 @@ def main():
         selected = cameras.head(args.limit)
 
     model = YOLO(args.model)
+    print(f"Model {args.model}: tiles {args.tile_size}px, model input {args.imgsz or model_imgsz(model)}px")
     signs = [-1, 1] if args.sign == "both" else [int(args.sign)]
     session = pb.make_session()
     building_cache = {}
@@ -218,7 +279,7 @@ def main():
         print(f"[{n}/{len(selected)}] {name}")
         img = get_image(camera)
 
-        dets = detect_doors(img, model, args.conf, args.nms_iou)
+        dets = detect_doors(img, model, args.conf, args.nms_iou, args.tile_size, args.imgsz)
         print(f"  {len(dets)} doors detected")
         save_overlay(img, dets, out_dir / f"{name}_detections.jpg")
         all_dets.append(dets.assign(image_id=name))

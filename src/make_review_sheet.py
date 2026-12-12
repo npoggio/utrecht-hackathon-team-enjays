@@ -57,7 +57,7 @@ def links(r, heading):
     return {
         "Street View": (f"https://www.google.com/maps/@?api=1&map_action=pano"
                         f"&viewpoint={lat:.6f},{lon:.6f}&heading={heading:.0f}&pitch=5&fov=80"),
-        "Google Maps": f"https://www.google.com/maps/search/?api=1&query={lat:.6f},{lon:.6f}",
+        "Google Maps": f"https://www.google.com/maps/search/?api=1&query={lat:.7f},{lon:.7f}",
         "BAG viewer": f"https://bagviewer.kadaster.nl/lvbag/bag-viewer/?objectId={bag_id}",
     }
 
@@ -92,7 +92,7 @@ def main():
     headers = ["#", "Photo crop (red box = detection)", "A: door in photo?", "B: right building & wall?",
                "Both correct", "Notes", "Street View", "Google Maps", "BAG viewer",
                "Nearest address (search this in BAG / 3DBAG)", "Addresses in building", "conf", "building_id", "latitude", "longitude", "rd_x", "rd_y", "nap_z",
-               "image_id", "u", "v"]
+               "image_id", "u", "v", "Google Maps URL (copy)"]
     ws.append(headers)
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FFFFFF")
@@ -116,11 +116,11 @@ def main():
         link = links(r, heading_deg(cam.X, cam.Y, r.rd_x, r.rd_y))
         ws.append([i + 1, None, None, None,
                    f'=IF(OR(C{row}="",D{row}=""),"",IF(AND(C{row}="yes",D{row}="yes"),"yes","no"))',
-                   None, "open", "open", "open",
+                   None, "Street View ↗", f"{r.latitude:.6f}, {r.longitude:.6f} ↗", "BAG viewer ↗",
                    address_label(r), None if pd.isna(r.get("n_addresses")) else int(r.n_addresses),
                    round(r.conf, 3), r.building_id, round(r.latitude, 6), round(r.longitude, 6),
                    round(r.rd_x, 2), round(r.rd_y, 2), round(r.nap_z, 2),
-                   r.image_id, round(r.u), round(r.v)])
+                   r.image_id, round(r.u), round(r.v), link["Google Maps"]])
         for col, name in zip("GHI", ["Street View", "Google Maps", "BAG viewer"]):
             ws[f"{col}{row}"].hyperlink = link[name]
             ws[f"{col}{row}"].style = "Hyperlink"
@@ -130,9 +130,9 @@ def main():
         for c in ws[row]:
             c.alignment = Alignment(vertical="center", wrap_text=c.column_letter == "F")
 
-    widths = {"A": 5, "B": THUMB / 7 + 2, "C": 12, "D": 14, "E": 10, "F": 30, "G": 11, "H": 11,
-              "I": 11, "J": 32, "K": 11, "L": 7, "M": 32, "N": 11, "O": 11, "P": 11, "Q": 11,
-              "R": 7, "S": 36}
+    widths = {"A": 5, "B": THUMB / 7 + 2, "C": 12, "D": 14, "E": 10, "F": 30, "G": 13, "H": 22,
+              "I": 13, "J": 32, "K": 11, "L": 7, "M": 32, "N": 11, "O": 11, "P": 11, "Q": 11,
+              "R": 7, "S": 36, "T": 7, "U": 7, "V": 70}
     for col, wdt in widths.items():
         ws.column_dimensions[col].width = wdt
 
