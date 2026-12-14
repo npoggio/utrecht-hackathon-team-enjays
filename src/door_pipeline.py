@@ -79,7 +79,8 @@ def model_imgsz(model, default=TILE_SIZE):
     return int(train_args.get("imgsz") or model.overrides.get("imgsz") or default)
 
 
-def detect_doors(img, model, conf=0.25, nms_iou=0.5, tile_size=TILE_SIZE, imgsz=None):
+def detect_doors(img, model, conf=0.25, nms_iou=0.5, tile_size=TILE_SIZE, imgsz=None,
+                 progress=None):
     """Run the model over overlapping tiles and return detections in full-image pixels.
 
     Columns: x1, y1, x2, y2 (box), conf, u, v (box centre: the pixel we raycast),
@@ -87,6 +88,7 @@ def detect_doors(img, model, conf=0.25, nms_iou=0.5, tile_size=TILE_SIZE, imgsz=
 
     tile_size: crop size cut from the image. imgsz: size the model resizes each crop to;
     defaults to the size the model was trained at.
+    progress: optional callback(done, total) called after each batch of tiles.
     """
     imgsz = imgsz or model_imgsz(model)
     h, w = img.shape[:2]
@@ -102,7 +104,10 @@ def detect_doors(img, model, conf=0.25, nms_iou=0.5, tile_size=TILE_SIZE, imgsz=
                 # local tile pixels -> global image pixels
                 rows.append(dict(x1=bx1 + x0, y1=by1 + y0, x2=bx2 + x0, y2=by2 + y0,
                                  conf=c, tile_x0=x0, tile_y0=y0))
-        print(f"\r  tiles {min(start + BATCH_SIZE, len(tiles))}/{len(tiles)}", end="", flush=True)
+        done = min(start + BATCH_SIZE, len(tiles))
+        print(f"\r  tiles {done}/{len(tiles)}", end="", flush=True)
+        if progress:
+            progress(done, len(tiles))
     print()
 
     dets = pd.DataFrame(rows, columns=["x1", "y1", "x2", "y2", "conf", "tile_x0", "tile_y0"])

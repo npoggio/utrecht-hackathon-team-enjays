@@ -373,9 +373,9 @@ def resize_for_display(image):
 
 # Draw the grid directly onto a smaller preview
 
-def visualize_grid(image, boxes):
+def visualize_grid(image, boxes, preview):
 
-    preview = resize_for_display(image)
+    preview = preview.copy()
 
     scale_x = preview.width / image.width
     scale_y = preview.height / image.height
@@ -402,17 +402,140 @@ def visualize_grid(image, boxes):
     return preview
 
 
+# Detection helpers
+
+RED = "#EF4444"
+
+# Detection and 3DBAG mapping run in a background thread from the moment a photo is
+# uploaded, at this lowest threshold; the confidence slider only filters the results.
+from demo_preload import MIN_CONFIDENCE, PreloadJob, show_progress
+
+
+def crop_with_box(image, detection, padding=50):
+
+    box = (
+        max(0, int(detection.x1) - padding),
+        max(0, int(detection.y1) - padding),
+        min(image.width, int(detection.x2) + padding),
+        min(image.height, int(detection.y2) + padding)
+    )
+
+    crop = image.crop(box)
+
+    ImageDraw.Draw(crop).rectangle(
+        (
+            detection.x1 - box[0],
+            detection.y1 - box[1],
+            detection.x2 - box[0],
+            detection.y2 - box[1]
+        ),
+        outline=RED,
+        width=2
+    )
+
+    return crop
+
+
+# A fragment reruns on its own: flipping through entrances
+# does not rerun (and redraw) the rest of the page.
+
+@st.fragment
+def entrance_inspector(detections, image):
+
+    count = len(detections)
+    index = min(st.session_state.get("entrance_index", 0), count - 1)
+
+    previous_col, label_col, next_col = st.columns([1, 3, 1])
+
+    if previous_col.button(
+        "◀ Previous", key="previous_entrance",
+        use_container_width=True, disabled=index == 0
+    ):
+        index -= 1
+
+    if next_col.button(
+        "Next ▶", key="next_entrance",
+        use_container_width=True, disabled=index == count - 1
+    ):
+        index += 1
+
+    st.session_state["entrance_index"] = index
+
+    label_col.markdown(
+        f"<p style='text-align: center; font-size: 18px; margin-top: 8px;'>"
+        f"Entrance <b>{index + 1}</b> of {count} "
+        f"<span style='color: #94A3B8;'>(highest confidence first)</span></p>",
+        unsafe_allow_html=True
+    )
+
+    detection = detections.iloc[index]
+
+    left, right = st.columns(2)
+
+    with left:
+
+        st.image(
+            crop_with_box(image, detection),
+            use_container_width=True
+        )
+
+    with right:
+
+        st.metric(
+            "Detection confidence",
+            f"{detection.conf:.1%}"
+        )
+
+        st.write("X coordinate:", round(detection.u, 2))
+        st.write("Y coordinate:", round(detection.v, 2))
+
+
 # Display the image
 
 if uploaded_image is not None:
 
-    original = Image.open(uploaded_image).convert("RGB")
+    # Decoding a ~150 MP TIFF and resizing it takes seconds, and Streamlit reruns the
+    # whole script on every click. Keep the decoded image and its previews in the
+    # session so they are made once per upload, not once per click.
+    image_cache = st.session_state.get("image_cache")
+    if not image_cache or image_cache["id"] != uploaded_image.file_id:
+        with st.spinner("Loading image..."):
+            loaded = Image.open(uploaded_image).convert("RGB")
+            image_cache = dict(
+                id=uploaded_image.file_id,
+                original=loaded,
+                preview=resize_for_display(loaded),
+                grids={}
+            )
+        st.session_state["image_cache"] = image_cache
+
+        # Start detection + 3DBAG mapping in the background right away,
+        # so the results are (partly) ready by the time those tabs are opened
+        from demo_bag import bag_session, building_cache
+
+        old_job = st.session_state.get("preload")
+        if old_job is not None:
+            old_job.cancel()
+
+        if MODEL_PATH.exists():
+            st.session_state["preload"] = PreloadJob(
+                uploaded_image.file_id, uploaded_image.name, image_cache["original"],
+                bag_session(), building_cache()
+            ).start()
+        else:
+            st.session_state["preload"] = None
+
+        st.session_state["entrance_index"] = 0
+        st.session_state.pop("bag_key", None)
+
+    job = st.session_state.get("preload")
+
+    original = image_cache["original"]
+    original_preview = image_cache["preview"]
 
     width, height = original.size
 
     boxes = create_grid(original, grid_size, stride)
-
-    original_preview = resize_for_display(original)
 
     # Display image statistics
 
@@ -470,7 +593,12 @@ if uploaded_image is not None:
 
         if st.checkbox("Show grid", value=True):
 
-            grid_image = visualize_grid(original, boxes)
+            grids = image_cache["grids"]
+            if (grid_size, stride) not in grids:
+                grids[(grid_size, stride)] = visualize_grid(
+                    original, boxes, original_preview
+                )
+            grid_image = grids[(grid_size, stride)]
 
             st.image(
                 grid_image,
@@ -580,63 +708,34 @@ if uploaded_image is not None:
 
         confidence = st.slider(
             "Confidence threshold",
-            0.05, 1.0, 0.25  # best F1 on the held-out test set
+            MIN_CONFIDENCE, 1.0, 0.25  # best F1 on the held-out test set
         )
 
-        if st.button("Detect entrances"):
+        st.caption(
+            "Detection starts in the background as soon as a photo is "
+            "uploaded. It runs once at the lowest threshold; moving "
+            "this slider only filters the results."
+        )
 
-            if not MODEL_PATH.exists():
+        if job is None:
 
-                st.error(f"Model weights not found: {MODEL_PATH}")
+            st.error(f"Model weights not found: {MODEL_PATH}")
 
+        elif job.detections is None:
+
+            if job.error:
+                st.error(f"Detection failed: {job.error}")
             else:
-
-                try:
-
-                    import cv2
-                    import numpy as np
-                    from ultralytics import YOLO
-                    from door_pipeline import detect_doors
-
-                    with st.spinner("Detecting building entrances..."):
-
-                        # Load the trained model
-                        model = YOLO(str(MODEL_PATH))
-
-                        # Convert PIL RGB image to OpenCV BGR
-                        img = cv2.cvtColor(
-                            np.asarray(original),
-                            cv2.COLOR_RGB2BGR
-                        )
-
-                        # Run Nico's detection pipeline
-                        detections = detect_doors(
-                            img,
-                            model,
-                            conf=confidence,
-                            nms_iou=0.5
-                        )
-
-                        # Save results for Streamlit reruns
-                        st.session_state["detections"] = detections
-                        st.session_state["detection_key"] = (
-                            uploaded_image.file_id,
-                            confidence
-                        )
-
-                except Exception as e:
-
-                    st.error(f"Detection failed: {e}")
+                show_progress(
+                    job, lambda: job.detections is not None or job.error
+                )
 
         # Display the results
 
-        if (
-            "detections" in st.session_state
-            and st.session_state.get("detection_key")
-            == (uploaded_image.file_id, confidence)
-        ):
+        else:
 
-            detections = st.session_state["detections"]
+            raw = job.detections
+            detections = raw[raw.conf >= confidence].reset_index(drop=True)
 
             predicted = original_preview.copy()
             draw = ImageDraw.Draw(predicted)
@@ -646,14 +745,16 @@ if uploaded_image is not None:
 
             for detection in detections.itertuples():
 
+                # Doors are only a few pixels wide in the preview:
+                # draw at least a 12 px box so each one stays visible
+                cx = detection.u * scale_x
+                cy = detection.v * scale_y
+                half_w = max(6, (detection.x2 - detection.x1) * scale_x / 2)
+                half_h = max(6, (detection.y2 - detection.y1) * scale_y / 2)
+
                 draw.rectangle(
-                    (
-                        detection.x1 * scale_x,
-                        detection.y1 * scale_y,
-                        detection.x2 * scale_x,
-                        detection.y2 * scale_y
-                    ),
-                    outline="#2DD4BF",
+                    (cx - half_w, cy - half_h, cx + half_w, cy + half_h),
+                    outline=RED,
                     width=3
                 )
 
@@ -690,37 +791,7 @@ if uploaded_image is not None:
 
                 st.subheader("Inspect detected entrances")
 
-                selected = st.selectbox(
-                    "Select a detected entrance",
-                    range(len(detections))
-                )
-
-                detection = detections.iloc[selected]
-
-                padding = 50
-
-                crop = original.crop((
-                    max(0, int(detection.x1) - padding),
-                    max(0, int(detection.y1) - padding),
-                    min(width, int(detection.x2) + padding),
-                    min(height, int(detection.y2) + padding)
-                ))
-
-                left, right = st.columns(2)
-
-                with left:
-
-                    st.image(crop, use_container_width=True)
-
-                with right:
-
-                    st.metric(
-                        "Detection confidence",
-                        f"{detection.conf:.1%}"
-                    )
-
-                    st.write("X coordinate:", round(detection.u, 2))
-                    st.write("Y coordinate:", round(detection.v, 2))
+                entrance_inspector(detections, original)
 
                 with st.expander("View all detections"):
 
@@ -748,7 +819,7 @@ if uploaded_image is not None:
 
         from demo_bag import render_bag_tab
 
-        render_bag_tab(original, uploaded_image)
+        render_bag_tab(original, uploaded_image, job, confidence)
 
 
 else:

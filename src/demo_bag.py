@@ -10,7 +10,6 @@ The camera pose is looked up by the uploaded file's name (BESTANDSNAAM in the Ge
 """
 import ast
 import math
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -21,6 +20,7 @@ from PIL import ImageDraw
 import door_pipeline as dp
 import projection_batch as pb
 from bag_addresses import add_addresses
+from demo_preload import find_camera, get_cameras, show_progress
 
 TEAL = [45, 212, 191]
 ORANGE = [251, 146, 60]
@@ -29,11 +29,6 @@ RED = [239, 68, 68]
 
 
 # --- Cached resources -------------------------------------------------------------
-
-@st.cache_resource
-def cameras():
-    return dp.load_cameras()
-
 
 @st.cache_resource
 def building_cache():
@@ -46,13 +41,6 @@ def bag_session():
     return pb.make_session()
 
 
-def find_camera(filename):
-    stem = Path(filename).stem
-    cams = cameras()
-    hit = cams[cams.BESTANDSNAAM == stem]
-    return hit.iloc[0] if len(hit) else None
-
-
 # --- Mapping ----------------------------------------------------------------------
 
 def heading_deg(cam_x, cam_y, x, y):
@@ -60,16 +48,11 @@ def heading_deg(cam_x, cam_y, x, y):
     return math.degrees(math.atan2(x - cam_x, y - cam_y)) % 360
 
 
-def map_detections(dets, camera):
-    bar = st.progress(0.0, text="Raycasting doors onto 3DBAG buildings...")
-
-    def progress(done, total):
-        if done % 10 == 0 or done == total:
-            bar.progress(done / total, text=f"Raycasting doors onto 3DBAG buildings... {done}/{total}")
-
-    rows = dp.geolocate_detections(dets, camera, [-1], bag_session(), building_cache(),
+def map_detections(dets, camera, session, buildings, progress=None):
+    """Raycast every detection onto 3DBAG walls. No Streamlit calls: also runs in the
+    background preload thread."""
+    rows = dp.geolocate_detections(dets, camera, [-1], session, buildings,
                                    progress=progress)
-    bar.empty()
     df = pd.DataFrame(rows)
     if "rd_x" in df:
         df["heading"] = [heading_deg(camera.X, camera.Y, x, y) if pd.notna(x) else np.nan
@@ -77,11 +60,13 @@ def map_detections(dets, camera):
     return df
 
 
-def load_footprints(bboxes):
-    """3DBAG footprint (LoD0) + ground/roof height per building, from the disk cache."""
+def load_footprints(mapped, session):
+    """3DBAG footprint (LoD0) + ground/roof height per building, from the disk cache.
+    No Streamlit calls: also runs in the background preload thread."""
+    bboxes = {ast.literal_eval(b) for b in mapped.get("bbox", pd.Series(dtype=str)).dropna()}
     footprints = {}
     for bbox in bboxes:
-        for page in pb.fetch_pages(bbox, dp.BAG_CACHE, bag_session()):
+        for page in pb.fetch_pages(bbox, dp.BAG_CACHE, session):
             for feature in page.get("features", []):
                 bid = feature["id"]
                 if bid in footprints:
@@ -162,7 +147,7 @@ def bag3d_url(d, camera, back=150, up=120):
 
 # --- The tab ------------------------------------------------------------------------
 
-def render_bag_tab(original, uploaded_image):
+def render_bag_tab(original, uploaded_image, job, confidence):
     st.header("3D BAG mapping")
     st.write(
         "Each detected entrance is turned into a ray from the aircraft's camera "
@@ -171,37 +156,67 @@ def render_bag_tab(original, uploaded_image):
         "real-world location, building and address."
     )
 
-    key = st.session_state.get("detection_key")
-    if "detections" not in st.session_state or not key or key[0] != uploaded_image.file_id:
-        st.info("Run **Entrance detection** first; its doors are mapped here.")
+    if job is None or job.file_id != uploaded_image.file_id:
+        st.info("Upload a photo to start; its entrances are mapped here.")
         return
-    dets = st.session_state["detections"]
+    if job.detections is None:
+        if job.error:
+            st.error(f"Entrance detection failed: {job.error}")
+            return
+        st.info("Entrance detection is still running in the background; "
+                "mapping onto 3DBAG starts as soon as it finishes.")
+        show_progress(job, lambda: job.detections is not None)
+        return
+    dets = job.detections[job.detections.conf >= confidence]
     if dets.empty:
-        st.warning("No entrances were detected, so there is nothing to map.")
+        st.warning("No entrances were detected at this confidence threshold, "
+                   "so there is nothing to map.")
         return
 
-    camera = find_camera(uploaded_image.name)
+    camera = job.camera
     if camera is None:
-        names = cameras().BESTANDSNAAM.tolist()
+        if not job.mapping_finished:
+            show_progress(job, lambda: job.mapping_finished)
+            return
+        names = get_cameras().BESTANDSNAAM.tolist()
         st.warning(f"'{uploaded_image.name}' does not match an image in the flight data. "
                    "Pick which photo this is to use its camera position:")
         name = st.selectbox("Photo (BESTANDSNAAM)", names)
-        camera = cameras()[cameras().BESTANDSNAAM == name].iloc[0]
+        camera = get_cameras()[get_cameras().BESTANDSNAAM == name].iloc[0]
     st.caption(f"Camera: {camera.BESTANDSNAAM} at RD ({camera.X:,.0f}, {camera.Y:,.0f}), "
                f"{camera.Z:,.0f} m above NAP")
 
-    map_key = (key, camera.BESTANDSNAAM)
-    if st.session_state.get("bag_key") != map_key:
-        if not st.button("Map entrances to 3D BAG buildings"):
+    if job.camera is not None:
+        # Preloaded in the background right after the upload
+        if job.mapped is None and job.error:
+            st.error(f"Mapping onto 3DBAG failed: {job.error}")
             return
-        mapped = map_detections(dets, camera)
-        with st.spinner("Loading building footprints..."):
-            bboxes = {ast.literal_eval(b) for b in mapped.get("bbox", pd.Series(dtype=str)).dropna()}
-            footprints = load_footprints(bboxes)
-        st.session_state.update(bag_key=map_key, bag_mapped=mapped, bag_footprints=footprints)
+        if job.mapped is None:
+            st.info("Mapping entrances onto 3DBAG buildings in the background...")
+            show_progress(job, lambda: job.mapped is not None or job.mapping_finished)
+            return
+        all_mapped, footprints = job.mapped, job.footprints
+    else:
+        # Photo not in the flight data: map on demand with the camera picked above
+        map_key = (job.file_id, camera.BESTANDSNAAM)
+        if st.session_state.get("bag_key") != map_key:
+            if not st.button("Map entrances to 3D BAG buildings"):
+                return
+            bar = st.progress(0.0, text="Raycasting doors onto 3DBAG buildings...")
+            all_mapped = map_detections(
+                job.detections, camera, bag_session(), building_cache(),
+                progress=lambda done, total: bar.progress(
+                    done / total, text=f"Raycasting doors onto 3DBAG buildings... {done}/{total}"))
+            bar.empty()
+            with st.spinner("Loading building footprints..."):
+                footprints = load_footprints(all_mapped, bag_session())
+            st.session_state.update(bag_key=map_key, bag_mapped=all_mapped,
+                                    bag_footprints=footprints)
+        all_mapped = st.session_state["bag_mapped"]
+        footprints = st.session_state["bag_footprints"]
 
-    mapped = st.session_state["bag_mapped"]
-    footprints = st.session_state["bag_footprints"]
+    # Everything was mapped at the lowest threshold; the slider filters
+    mapped = all_mapped[all_mapped.conf >= confidence]
     doors = mapped[mapped.status == "wall_candidate"].copy()
     doors = doors[doors.building_id.isin(footprints)]
 
